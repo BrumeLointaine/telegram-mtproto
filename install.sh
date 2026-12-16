@@ -133,9 +133,11 @@ fi
 
 # ---------- 端口占用检查（被其他程序占用则在改动系统前退出）----------
 if command -v ss >/dev/null 2>&1; then
-    LISTENERS=$(ss -H -ltnp "sport = :${BIND_PORT}" 2>/dev/null || true)
+    LISTENERS=$(ss -ltnp "sport = :${BIND_PORT}" 2>/dev/null | grep LISTEN || true)
     if [[ -n "$LISTENERS" ]]; then
-        if grep -q '"mtg"' <<<"$LISTENERS"; then
+        # 容器里 ss -p 可能不显示进程名，再用进程列表兜底判断是不是现有 mtg
+        if grep -q '"mtg"' <<<"$LISTENERS" \
+                || ps aux 2>/dev/null | grep -q '[m]tg run'; then
             warn "端口 ${BIND_PORT} 正被现有 mtg 使用，将升级/重启它"
         else
             echo "$LISTENERS" >&2
@@ -328,13 +330,19 @@ respawn_delay=3
 respawn_max=0
 
 depend() {
-    need net
+    use net
     after firewall
 }
 EOF
     chmod 755 /etc/init.d/mtg
     rc-update add mtg default >/dev/null 2>&1 || true
-    if ! rc-service mtg restart >/dev/null 2>&1 && ! rc-service mtg start; then
+    # 容器里 OpenRC 往往不是 PID 1，没有 softlevel 时 rc-service 会拒绝启动服务
+    if [[ ! -e /run/openrc/softlevel ]]; then
+        warn "未检测到 OpenRC 正常启动（可能是容器环境），使用兼容模式启动；容器重启后服务可能不会自动拉起"
+        mkdir -p /run/openrc
+        touch /run/openrc/softlevel
+    fi
+    if ! rc-service mtg restart && ! rc-service mtg start; then
         tail -n 20 /var/log/mtg.log 2>/dev/null || true
         die "mtg 启动失败，请查看上面的日志"
     fi
@@ -345,12 +353,16 @@ service_active() {
     if [[ $HAS_SYSTEMD -eq 1 ]]; then
         systemctl is-active --quiet mtg
     else
-        rc-service mtg status >/dev/null 2>&1
+        local out
+        out=$(rc-service mtg status 2>&1 || true)
+        grep -q "status: started" <<<"$out"
     fi
 }
 port_listening() {
     command -v ss >/dev/null 2>&1 || return 0   # 没有 ss 时只靠服务状态判断
-    ss -H -ltnp "sport = :${BIND_PORT}" 2>/dev/null | grep -q '"mtg"'
+    # 只确认端口在监听即可：容器里 ss -p 可能拿不到进程名，按进程名匹配会误判
+    # （安装前已确认该端口空闲或被 mtg 占用）
+    ss -ltn "sport = :${BIND_PORT}" 2>/dev/null | grep -q LISTEN
 }
 
 RUNNING=0
@@ -368,12 +380,26 @@ done
 if [[ $RUNNING -eq 1 ]]; then
     log "mtg 服务已成功启动并监听 TCP ${BIND_PORT}（IPv4）"
 else
+    warn "健康检查未通过，输出诊断信息（不含密钥）："
     if [[ $HAS_SYSTEMD -eq 1 ]]; then
+        systemctl status mtg --no-pager 2>&1 | head -n 20 || true
         journalctl -u mtg -n 20 --no-pager || true
     else
+        rc-service mtg status 2>&1 || true
+        echo "--- /var/log/mtg.log (最后 20 行) ---"
         tail -n 20 /var/log/mtg.log 2>/dev/null || true
+        echo "--- 日志结束 ---"
     fi
-    die "mtg 启动失败或未监听端口，请查看上面的日志"
+    echo "--- 端口 ${BIND_PORT} 监听情况 ---"
+    ss -ltnp "sport = :${BIND_PORT}" 2>&1 || true
+    echo "--- mtg 进程 ---"
+    ps aux 2>/dev/null | grep '[m]tg' || echo "(无 mtg 进程)"
+    echo "--- 文件与用户 ---"
+    ls -l /etc/mtg.toml /usr/local/bin/mtg 2>&1 || true
+    [[ $HAS_OPENRC -eq 1 ]] && { ls -l /var/log/mtg.log 2>&1 || true; }
+    id mtg 2>&1 || true
+    command -v getcap >/dev/null 2>&1 && { getcap /usr/local/bin/mtg 2>&1 || true; }
+    die "mtg 启动失败或未监听端口，请把上面的诊断输出发出来排查"
 fi
 
 # mtg 自带诊断：时钟、Telegram DC 连通性、伪装域名 DNS 是否指向本机等
